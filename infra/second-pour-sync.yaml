@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
-  Second Pour - personal sync backend. Cognito sign-in (owner only), an Identity Pool that hands the
-  signed-in user short-lived credentials scoped to their own folder, a private S3 bucket, and a
-  $1/month budget alert. Everything is tagged project=second-pour.
+  Second Pour backend. Cognito sign-in (invite only), an Identity Pool that hands each signed-in user
+  short-lived credentials scoped to their own folder, a private S3 bucket, an AI proxy (Lambda) that
+  keeps the Anthropic key server-side with a per-user monthly quota, and a budget alert.
+  Everything is tagged project=second-pour.
 
 Parameters:
   OwnerEmail:
@@ -23,6 +24,17 @@ Parameters:
   BudgetLimitUsd:
     Type: Number
     Default: 1
+  AiMonthlyLimit:
+    Type: Number
+    Default: 50
+    Description: AI label reads allowed per user per calendar month.
+  AiModel:
+    Type: String
+    Default: claude-opus-5-5
+  ApiKeyParameter:
+    Type: String
+    Default: /secondpour/anthropic-api-key
+    Description: SSM SecureString holding the Anthropic API key. Create it yourself in the console; it is never in this template.
 
 Resources:
   # ---------- Sign-in ----------
@@ -208,12 +220,115 @@ Resources:
         - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
           Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref OwnerEmail }]
 
+  # ---------- AI proxy: Anthropic key stays in AWS, signed-in users only ----------
+  UsageTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: secondpour-ai-usage
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: pk, AttributeType: S }]
+      KeySchema: [{ AttributeName: pk, KeyType: HASH }]
+      TimeToLiveSpecification: { AttributeName: expiresAt, Enabled: true }
+      SSESpecification: { SSEEnabled: true }
+      Tags:
+        - { Key: project, Value: second-pour }
+
+  AiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: secondpour-ai-proxy
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: ai-proxy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${ApiKeyParameter}'
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: '*'
+                Condition:
+                  StringEquals: { kms:ViaService: !Sub 'ssm.${AWS::Region}.amazonaws.com' }
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !GetAtt UsageTable.Arn
+      Tags:
+        - { Key: project, Value: second-pour }
+
+  AiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/secondpour-ai-proxy
+      RetentionInDays: 30
+
+  AiFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: AiLogs
+    Properties:
+      FunctionName: secondpour-ai-proxy
+      Description: Reads whiskey labels with Claude for signed-in Second Pour users
+      Runtime: nodejs24.x
+      Handler: index.handler
+      Role: !GetAtt AiRole.Arn
+      Timeout: 120
+      MemorySize: 256
+      Environment:
+        Variables:
+          REGION: !Ref AWS::Region
+          USER_POOL_ID: !Ref UserPool
+          CLIENT_ID: !Ref AppClient
+          KEY_PARAM: !Ref ApiKeyParameter
+          TABLE: !Ref UsageTable
+          MONTHLY_LIMIT: !Ref AiMonthlyLimit
+          MODEL: !Ref AiModel
+          ALLOWED_ORIGINS: !Sub '${AppOrigin},http://localhost:8000'
+      Code:
+        ZipFile: |
+          const e=require('node:crypto'),{SSMClient:t,GetParameterCommand:r}=require('@aws-sdk/client-ssm'),{DynamoDBClient:n,UpdateItemCommand:a}=require('@aws-sdk/client-dynamodb'),{REGION:o,USER_POOL_ID:s,CLIENT_ID:i,KEY_PARAM:c,TABLE:u,MONTHLY_LIMIT:l,MODEL:d,ALLOWED_ORIGINS:p}=process.env,m=`https://cognito-idp.${o}.amazonaws.com/${s}`,f=Number(l||50),h=new t({}),g=new n({});let y=null,w=null;const b=(e,t)=>({statusCode:e,headers:{'content-type':'application/json'},body:JSON.stringify(t)}),_=e=>Buffer.from(e.replace(/-/g,'+').replace(/_/g,'/'),'base64');async function S(e,t=1){const r=(new Date).toISOString().slice(0,7);try{const n=await g.send(new a({TableName:u,Key:{pk:{S:`${e}#${r}`}},UpdateExpression:'ADD n :d SET expiresAt = if_not_exists(expiresAt, :exp)',ConditionExpression:t>0?'attribute_not_exists(n) OR n < :limit':'attribute_exists(n)',ExpressionAttributeValues:{':d':{N:String(t)},':exp':{N:String(Math.floor(Date.now()/1e3)+864e4)},...t>0?{':limit':{N:String(f)}}:{}},ReturnValues:'UPDATED_NEW'}));return Number(n.Attributes.n.N)}catch(e){if('ConditionalCheckFailedException'===e.name)return null;throw e}}exports.handler=async t=>{const n=t.requestContext?.http?.method;if('POST'!==n)return b(405,{error:'method_not_allowed'});const a=t.headers?.origin||'';if(!String(p||'').split(',').includes(a))return b(403,{error:'origin_not_allowed'});let o,s;try{o=await async function(t){const r=String(t||'').split('.');if(3!==r.length)throw new Error('bad token');const n=JSON.parse(_(r[0])),a=JSON.parse(_(r[1]));if('RS256'!==n.alg)throw new Error('bad alg');if(!w||!w.find(e=>e.kid===n.kid)){const e=await fetch(`${m}/.well-known/jwks.json`);w=(await e.json()).keys||[]}const o=w.find(e=>e.kid===n.kid);if(!o)throw new Error('unknown key');if(!e.verify('RSA-SHA256',Buffer.from(`${r[0]}.${r[1]}`),e.createPublicKey({key:o,format:'jwk'}),_(r[2])))throw new Error('bad signature');const s=Math.floor(Date.now()/1e3);if(a.iss!==m||a.aud!==i||'id'!==a.token_use||!(a.exp>s))throw new Error('bad claims');return a}((t.headers?.authorization||'').replace(/^Bearer\s+/i,''))}catch{return b(401,{error:'sign_in_required',message:'Sign in to use label recognition.'})}try{s=JSON.parse(t.isBase64Encoded?Buffer.from(t.body||'','base64').toString():t.body||'')}catch{return b(400,{error:'bad_request'})}const{image:u,prompt:l,schema:g}=s||{};if('string'!=typeof u||!u||u.length>5e6||!/^[A-Za-z0-9+/=]+$/.test(u)||'string'!=typeof l||l.length>4e3||!g||'object'!=typeof g||JSON.stringify(g).length>2e4)return b(400,{error:'bad_request'});const k=await S(o.sub);if(null===k)return b(429,{error:'quota',message:`You've used all ${f} label reads for this month. Enter the details by hand, or try again next month.`,limit:f});let x;try{x=await async function(){if(y)return y;const e=await h.send(new r({Name:c,WithDecryption:!0}));return y=e.Parameter.Value.trim(),y}()}catch(e){return console.error('API key not available',e.name),await S(o.sub,-1).catch(()=>{}),b(503,{error:'not_configured',message:'Label recognition is not set up yet.'})}const E=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'content-type':'application/json','x-api-key':x,'anthropic-version':'2023-06-01','anthropic-beta':'server-side-fallback-2026-07-01'},body:JSON.stringify({model:d,max_tokens:6e3,fallbacks:'default',output_config:{effort:'medium',format:{type:'json_schema',schema:g}},messages:[{role:'user',content:[{type:'image',source:{type:'base64',media_type:'image/jpeg',data:u}},{type:'text',text:l}]}]})}),N=await E.json().catch(()=>({}));if(!E.ok){await S(o.sub,-1).catch(()=>{}),console.error('Anthropic error',E.status,N?.error?.type),401===E.status&&(y=null);const e=429===E.status||529===E.status?503:502;return b(e,{error:'upstream',status:E.status,message:N?.error?.message||'The AI service returned an error.'})}return b(200,{stop_reason:N.stop_reason,text:(N.content||[]).filter(e=>'text'===e.type).map(e=>e.text).join(''),usage:{used:k,limit:f}})};
+      Tags:
+        - { Key: project, Value: second-pour }
+
+  AiUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt AiFunction.Arn
+      AuthType: NONE   # the function itself verifies the Cognito sign-in token
+      Cors:
+        AllowOrigins: [!Ref AppOrigin, http://localhost:8000]
+        AllowMethods: [POST]
+        AllowHeaders: [authorization, content-type]
+        MaxAge: 3600
+
+  AiUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AiFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: '*'
+      FunctionUrlAuthType: NONE
+
+  AiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AiFunction
+      Action: lambda:InvokeFunction
+      Principal: '*'
+      InvokedViaFunctionUrl: true
+
 Outputs:
   AppConfig:
     Description: Paste this into js/aws-config.js (none of these values are secrets).
     Value: !Sub >-
       {"region":"${AWS::Region}","userPoolId":"${UserPool}","clientId":"${AppClient}",
       "domain":"https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com",
-      "identityPoolId":"${IdentityPool}","bucket":"${Bucket}"}
+      "identityPoolId":"${IdentityPool}","bucket":"${Bucket}","aiUrl":"${AiUrl.FunctionUrl}"}
   BucketName:
     Value: !Ref Bucket
